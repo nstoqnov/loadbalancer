@@ -1,0 +1,5 @@
+# Build artifacts
+__debug_bin*
+*.exe
+# macOS
+.DS_Store

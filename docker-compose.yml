@@ -1,0 +1,30 @@
+version: "3.8"
+
+services:
+  # -------------------------
+  # Our Custom Load Balancer
+  # -------------------------
+  loadbalancer:
+    build: . # Tells Docker to build the Dockerfile in this directory
+    ports:
+      - "8080:8080" # Maps your laptop's port 8080 to the container's port 8080
+    depends_on:
+      - backend1
+      - backend2
+      - backend3
+
+  # -------------------------
+  # Dummy Backend Servers
+  # -------------------------
+  backend1:
+    image: python:3.9-alpine
+    # Creates an index.html and starts a web server on port 80
+    command: sh -c "echo 'Response from Backend 1 (Server A)' > index.html && python -m http.server 80"
+
+  backend2:
+    image: python:3.9-alpine
+    command: sh -c "echo 'Response from Backend 2 (Server B)' > index.html && python -m http.server 80"
+
+  backend3:
+    image: python:3.9-alpine
+    command: sh -c "echo 'Response from Backend 3 (Server C)' > index.html && python -m http.server 80"
