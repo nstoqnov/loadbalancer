@@ -1,32 +1,43 @@
 package main
 
 import (
-	"log"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"os/signal"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
-// Backend represents a single target server instance
+// --- CONFIGURATION STRUCT ---
+type Config struct {
+	Port     int      `json:"port"`
+	Backends []string `json:"backends"`
+}
+
+// --- CORE STRUCTS ---
 type Backend struct {
 	URL          *url.URL
 	Alive        bool
-	mux          sync.RWMutex // Protects the 'Alive' boolean from race conditions
+	mux          sync.RWMutex
 	ReverseProxy *httputil.ReverseProxy
 }
 
-// SetAlive safely updates the backend's status
 func (b *Backend) SetAlive(alive bool) {
 	b.mux.Lock()
 	b.Alive = alive
 	b.mux.Unlock()
 }
 
-// IsAlive safely reads the backend's status
 func (b *Backend) IsAlive() bool {
 	b.mux.RLock()
 	alive := b.Alive
@@ -34,66 +45,46 @@ func (b *Backend) IsAlive() bool {
 	return alive
 }
 
-// ServerPool holds our collection of backends
 type ServerPool struct {
 	backends []*Backend
-	current  uint64 // Keeps track of whose turn it is
+	current  uint64
 }
 
-// AddBackend appends a new server to the pool
 func (s *ServerPool) AddBackend(backend *Backend) {
 	s.backends = append(s.backends, backend)
 }
 
-// NextPeer atomically calculates the next ALIVE backend using Round Robin
 func (s *ServerPool) NextPeer() *Backend {
 	next := atomic.AddUint64(&s.current, uint64(1))
 	l := uint64(len(s.backends))
 
 	for i := uint64(0); i < l; i++ {
 		idx := next % l
-
 		if s.backends[idx].IsAlive() {
-			// If we had to skip dead servers to find this one, update the global counter
-			// so the next request continues from this new successful index
 			if i != 0 {
 				atomic.StoreUint64(&s.current, next)
 			}
 			return s.backends[idx]
 		}
-		// If it's dead, increment and try the next one
 		next++
 	}
-
-	// If we loop through everything and find nothing, return nil (all servers down)
 	return nil
 }
 
-// lbHandler serves as the entry point for all incoming requests
 func (s *ServerPool) lbHandler(w http.ResponseWriter, r *http.Request) {
-	// --- DEBUGGING SNIPPET ---
-	requestDump, err := httputil.DumpRequest(r, true)
-	if err != nil {
-		log.Println("Error dumping request:", err)
-	}
-	log.Printf("INCOMING REQUEST:\n%s\n", string(requestDump))
-	// -------------------------
-
 	peer := s.NextPeer()
 	if peer != nil {
-		log.Printf("Routing traffic to: %s\n", peer.URL)
+		// Using slog for structured key-value logging
+		slog.Info("routing traffic", "client_ip", r.RemoteAddr, "target", peer.URL.String())
 		peer.ReverseProxy.ServeHTTP(w, r)
 		return
 	}
 	http.Error(w, "Service not available", http.StatusServiceUnavailable)
 }
 
-// healthCheck pings the backend via a TCP connection to see if it's reachable
 func (s *ServerPool) healthCheck() {
 	for _, b := range s.backends {
 		status := "up"
-
-		// Attempt a TCP connection with a 2-second timeout
 		timeout := 2 * time.Second
 		conn, err := net.DialTimeout("tcp", b.URL.Host, timeout)
 
@@ -102,18 +93,14 @@ func (s *ServerPool) healthCheck() {
 			status = "down"
 		} else {
 			b.SetAlive(true)
-			conn.Close() // Close the test connection so we don't leak file descriptors
+			conn.Close()
 		}
-
-		log.Printf("[%s] Server is %s\n", b.URL.Host, status)
+		slog.Debug("health check result", "server", b.URL.Host, "status", status)
 	}
 }
 
-// StartHealthCheck runs the health check continuously in the background
 func (s *ServerPool) StartHealthCheck() {
-	// Create a ticker that fires every 10 seconds
 	t := time.NewTicker(time.Second * 10)
-
 	for {
 		select {
 		case <-t.C:
@@ -122,42 +109,78 @@ func (s *ServerPool) StartHealthCheck() {
 	}
 }
 
+// --- MAIN LIFECYCLE ---
 func main() {
-	// 1. Define our backend servers
-	serverPorts := []string{
-		"http://localhost:8001",
-		"http://localhost:8002",
-		"http://localhost:8003",
+	// 1. Initialize structured JSON logger
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	// 2. Load Configuration from JSON
+	configFile, err := os.Open("config.json")
+	if err != nil {
+		slog.Error("failed to open config.json", "error", err)
+		os.Exit(1)
+	}
+	defer configFile.Close()
+
+	var config Config
+	if err := json.NewDecoder(configFile).Decode(&config); err != nil {
+		slog.Error("failed to parse config.json", "error", err)
+		os.Exit(1)
 	}
 
+	// 3. Initialize Server Pool
 	serverPool := ServerPool{}
-
-	// 2. Initialize the pool
-	for _, port := range serverPorts {
+	for _, port := range config.Backends {
 		serverUrl, err := url.Parse(port)
 		if err != nil {
-			log.Fatal(err)
+			slog.Error("invalid backend URL", "url", port, "error", err)
+			continue
 		}
-
 		proxy := httputil.NewSingleHostReverseProxy(serverUrl)
-
 		serverPool.AddBackend(&Backend{
 			URL:          serverUrl,
 			Alive:        true,
 			ReverseProxy: proxy,
 		})
-		log.Printf("Configured backend: %s\n", serverUrl)
+		slog.Info("configured backend", "url", serverUrl.String())
 	}
 
-	// 3. Launch the health checker in a background Goroutine
+	// 4. Start Health Checks
 	go serverPool.StartHealthCheck()
 
-	// 4. Route all traffic through our ServerPool handler
-	http.HandleFunc("/", serverPool.lbHandler)
-
-	// 5. Start the main infinite loop to listen for connections
-	log.Println("Load Balancer started at port 8080")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
-		log.Fatal(err)
+	// 5. Configure the HTTP Server
+	server := &http.Server{
+		Addr:    fmt.Sprintf(":%d", config.Port),
+		Handler: http.HandlerFunc(serverPool.lbHandler),
 	}
+
+	// 6. Run the server in a Goroutine so it doesn't block
+	go func() {
+		slog.Info("load balancer started", "port", config.Port)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server crashed", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	// 7. Graceful Shutdown Setup
+	// Create a channel that listens for OS interrupt signals (Ctrl+C, Docker stop)
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
+	// The main function blocks here until a signal is received in the channel
+	<-quit
+	slog.Info("shutting down server... waiting for active connections to finish")
+
+	// Create a context with a 10-second timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Tell the server to stop accepting new connections and finish active ones
+	if err := server.Shutdown(ctx); err != nil {
+		slog.Error("server forced to shutdown", "error", err)
+	}
+
+	slog.Info("server exited gracefully")
 }
